@@ -1032,6 +1032,27 @@ Contingencies the headroom comfortably covers, should you want them: RDS for dem
 6. **Check the Cost Explorer weekly.** Five minutes, every Monday, one named owner.
 7. **Verify the credit expiry date.** Credits typically expire on a fixed date regardless of balance —
    if they expire before the event, that is a planning problem you want to find now (§14).
+8. **A nightly scheduled auto-stop.** The Budgets action in item 2 catches a runaway at $150 — weeks
+   too late. This catches "we forgot to stop it on Tuesday" the same night, and it is the highest-value
+   guardrail here because forgetting to stop the instance is the single largest budget risk (§13.1).
+
+```bash
+# EventBridge Scheduler calling the EC2 API directly — no Lambda, no code to maintain (§13.9).
+aws scheduler create-schedule \
+  --name mediscribe-nightly-stop \
+  --schedule-expression "cron(0 2 * * ? *)" \
+  --flexible-time-window '{"Mode":"OFF"}' \
+  --target '{
+      "Arn":"arn:aws:scheduler:::aws-sdk:ec2:stopInstances",
+      "RoleArn":"arn:aws:iam::<account>:role/<scheduler-role>",
+      "Input":"{\"InstanceIds\":[\"<instance-id>\"]}"
+    }'
+```
+
+The 30-second version, if that is fiddly: `0 2 * * * /sbin/shutdown -h now` in the instance's root
+crontab. An EBS-backed instance with the default shutdown behaviour stops (not terminates), and
+compute billing stops with it. Less robust — it cannot help if the box is wedged — but far better than
+nothing. Pick one **today**; an unset guardrail protects nothing.
 
 ### 13.4 Textract — the one service that can surprise you
 
@@ -1111,6 +1132,73 @@ Recorded so nobody spends a day rediscovering these:
 | **Free-tier `t3.micro`** | 1 GB RAM. The worker needs 3 GB+ (§4.2). No amount of tuning fits BioClinicalBERT into it — do not spend a day trying. |
 | **Fargate instead of EC2** | Per-second billing sounds cheaper, but 4 GB tasks running during rehearsals cost more than a stopped EC2 instance, and it adds task definitions and a load balancer. |
 | **Skipping AWS entirely, demoing on a laptop** | Genuinely free, and a real fallback if credits run dry. Rejected as the *default* because the SRS specifies AWS, S3 and Textract need AWS regardless, and judges may want a URL. Keep it in your pocket. |
+| **AWS Lambda for the pipeline worker** | Compute would be free at our volume — but cold starts make it demo-hostile, and fixing that costs 9× the entire EC2 plan. Full treatment in §13.9. |
+
+### 13.9 Serverless (Lambda) — evaluated, and mostly rejected
+
+Worth writing out, because the intuition under a budget constraint is that Lambda must be cheaper. At
+our volume it *is* — and that still does not make it the right choice.
+
+#### Lambda as the Celery worker
+
+The obvious candidate: replace the `worker` container with a container-image Lambda running the
+extraction → NLP → validation pipeline. It clears the technical bars — 10 GB memory ceiling (we need
+4 GB), 15-minute timeout (jobs take ~30 s), 10 GB container image limit (ours is ~4 GB).
+
+**Cost is not the objection. It is free:**
+
+| Volume | GB-seconds | Cost |
+|---|---|---|
+| 50 jobs (demo day) | 6,000 | ~$0.10 — inside the always-free 400,000 GB-s/month |
+| 500 jobs (whole project) | 60,000 | ~$1.00 — still inside the free tier |
+| 5,000 jobs | 600,000 | ~$10 |
+
+**The objections are operational:**
+
+1. **Cold starts, in front of judges.** A ~4 GB image plus loading BioClinicalBERT into memory is a
+   realistic **15–45 second** cold start. Lambda keeps an environment warm for only 5–15 minutes of
+   inactivity, so the natural rhythm of judging — a burst of activity, a gap while judges talk, another
+   burst — hits cold starts *repeatedly*, and hits one on the first upload of the session.
+2. **Fixing that costs more than everything else combined.** Provisioned Concurrency keeps one
+   environment warm at ~**$44/month** for a 4 GB function — versus ~$15 for the entire EC2 plan across
+   three months. Roughly **9× the monthly cost** to solve a problem the EC2 worker does not have.
+3. **It saves almost nothing anyway.** `api`, `frontend`, `postgres`, `redis` and `caddy` still need the
+   instance — that is 2.4 GB, so the box could drop from `t3.large` to `t3.medium` and save **$4.16**
+   across the project. Four dollars, for a second deployment mechanism.
+4. **Development friction, on a 2–3 developer team.** Debugging a Celery task locally is `docker compose
+   up` and a breakpoint. Debugging a container Lambda locally means SAM or LocalStack, and a second way
+   to run the same code that must be kept in sync.
+5. **It contradicts the SRS and breaks portability.** SRS §20 specifies Celery. More importantly, a
+   Celery task is the *same code* under Compose and under Kubernetes (§11, §12) — one image, three
+   targets. A Lambda handler is a different programming model, portable to neither without adaptation,
+   so adopting it now means rewriting twice rather than once.
+
+**Verdict: no.** Free compute does not compensate for a demo that stalls 30 seconds on first use.
+
+#### Full serverless (API Gateway + Lambda + S3/CloudFront), evaluated
+
+FastAPI runs on Lambda via Mangum, and the frontend would sit happily on S3 + CloudFront. It fails on
+the database: Lambda cannot talk to a Postgres container, so this forces RDS (~$14/month) or Aurora
+Serverless v2, which bills a **0.5 ACU minimum (~$43/month)** even at zero traffic. Redis becomes
+ElastiCache or a rewrite onto SQS.
+
+The result costs *more* than the current plan, requires rewriting the modular monolith the SRS §8.1
+explicitly calls for, and reintroduces cold starts on the API path. Rejected.
+
+#### Where Lambda genuinely would fit — and still is not needed
+
+The one good fit is the **scheduled auto-stop** guardrail (§13.3, item 8): a tiny function on a nightly
+schedule that stops the instance if someone forgot. It targets the single largest budget risk, and at
+128 MB × 3 s × 30 days it is ~11 GB-seconds/month — comfortably free forever.
+
+But **EventBridge Scheduler can call `ec2:StopInstances` directly as a universal target**, with no
+function and no code to maintain. Same outcome, less to go wrong. So even here the answer is "Lambda
+would work, and something simpler works better."
+
+**[engineering decision]** If a genuinely event-driven need appears later — an S3-triggered hook, an
+async Textract completion handler via SNS — Lambda is the right tool and should be used. Nothing here
+argues against Lambda generally; it argues against Lambda for a long-running, model-loading, latency-
+sensitive workload that already has a home.
 
 ---
 
