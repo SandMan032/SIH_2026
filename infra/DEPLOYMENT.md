@@ -25,6 +25,7 @@ deployment, and nothing in this document should be read as claiming otherwise.
 | **No real ABHA / ABDM credentials.** | Tier 1 "verified" facts come from a simulated ABHA fixture (`backend/seeds/abha_tier1.json`). There is no ABDM integration and no sandbox registration. |
 | **Not HIPAA or DPDP compliant.** | No BAA with AWS, no DPO, no consent artefacts, no data-retention policy, no breach process, no audit certification. SRS §34 says the same thing: this is an engineering specification, not a regulatory assessment. |
 | **Not a production security posture.** | Security controls here (§5) exist to avoid leaking *our own* API keys and to demonstrate correct practice. They are not sufficient for real health data. |
+| **Hard budget ceiling: $200 in AWS credits.** | There is no payment method behind this beyond the credits. Exhausting them stops the project, so every sizing decision below is cost-constrained. See §13 — and note that the single biggest lever is **stopping the instance when nobody is using it**, not choosing a smaller one. |
 
 If this project ever moves toward real patient data, deployment must be redesigned from scratch —
 encryption key management, access logging, data residency, consent, and retention are all out of
@@ -62,6 +63,7 @@ This is a sizing decision, not a capability gap. State it that way if a judge as
 | **Unfamiliar failure modes** | EKS adds a control plane, IRSA trust policies, an ingress controller, node group sizing, and liveness/readiness probe tuning. Each is a new way for the demo to break, and each fails in a way this team has not debugged before. Under time pressure that is the dominant risk. |
 | **Opportunity cost** | Hours spent on cluster operations are hours not spent on the Patient Memory Engine — the trust-tiered, append-only, conflict-aware longitudinal memory that is the project's actual research contribution. The infrastructure is not what is being evaluated; the memory engine is. |
 | **Nothing required it** | Kubernetes was not required by faculty, by the SIH evaluation criteria, or by any rubric we have been given. It was a self-imposed direction from earlier working notes. On inspection, the scale does not justify it. |
+| **Budget** | We have $200 in credits, total. An EKS control plane, two nodes, a NAT gateway and an ALB run about **$244/month — the entire credit gone in 25 days**, before a single line of application work. This alone settles it (§13.7). |
 
 ### How to defend it
 
@@ -180,53 +182,90 @@ on demo morning.
 |---|---|---|
 | **EC2** — single instance, Docker + Compose | Runs `api`, `worker`, `frontend`, `redis`, `caddy` | §2. One node, one `docker compose up`, one thing to debug. |
 | **ECR** | Built container images, tagged by commit SHA | Images build in CI, never on the box. Building on EC2 means a slow, memory-hungry build competing with the running demo, and a box whose state nobody can reproduce. |
-| **RDS PostgreSQL** | System of record — all 12 tables | See §4.1. Not a Postgres container. This one is load-bearing. |
+| **PostgreSQL** (container, on the instance) | System of record — all 12 tables | See §4.1. **Revised under the budget constraint** — RDS is ~$14/month for a database holding a few thousand synthetic rows, and the invariant it was protecting can be protected for free. |
 | **Redis** (container) | Celery broker + result backend | Queue state is disposable — a lost queue costs a re-upload. In-container is fine. ElastiCache is the scale-up swap and buys nothing today. |
 | **S3** | Uploaded source documents (PDF/JPG/PNG) | Private bucket, SSE enabled, Block Public Access on, no public policy. Uploads go here from day one — never to container local disk (§9). |
 | **Textract** | OCR for the **typed-document pathway only** | Handwritten and multilingual input route to Gemini 2.5 Pro VLM instead, per the Input Processing design and `api-endpoint-contracts.md` §1.1–1.3. Textract is not asked to read handwriting. |
 | **SSM Parameter Store** (SecureString) | Gemini API key, DB credentials, JWT signing key | Free at our volume; Secrets Manager (~$0.40/secret/month) is equally fine and adds rotation we will not use. **[engineering decision]** Either is acceptable — pick one and be consistent. |
-| **CloudWatch Logs** | Container logs shipped off the box | So a crashed container's logs survive the crash (§8.2). |
-| **ACM + Route 53** | TLS certificate and DNS, *if* a domain is used | Optional — see the open decision in §12. Without a domain, the demo runs over plain HTTP on the instance's public DNS. |
+| **CloudWatch Logs** | Container logs shipped off the box | So a crashed container's logs survive the crash (§8.2). Set a **retention policy** (7 days) — the default is "never expire", which bills forever. |
+| **ACM + Route 53** | TLS certificate and DNS, *if* a domain is used | Optional — see the open decision in §14. ACM certificates are free; a Route 53 hosted zone is $0.50/month. Without a domain, the demo runs over plain HTTP on the instance's public DNS. |
 
-### 4.1 Why RDS and not a Postgres container
+### 4.0 Services we are deliberately **not** using
 
-This is the least obvious choice here, so the reasoning is written out.
+Under a $200 ceiling, the expensive mistakes are architectural defaults that quietly bill by the hour.
+None of these is needed at demo scale:
 
-Step 3's core guarantee is that `patient_memory_event` is **append-only** — corrections and trust-tier
-changes are new rows, never edits. The Step 3 dev spec states that this is
+| Avoid | Why it would cost us | Do instead |
+|---|---|---|
+| **NAT Gateway** | ~$33/month plus data processing, billed hourly whether or not traffic flows. The classic way a student AWS budget evaporates. | Put the instance in a **public subnet** with a restrictive security group. No NAT required. |
+| **Application Load Balancer** | ~$16/month base plus LCU charges | Caddy on the instance (§6). |
+| **Elastic IP** | Billed ~$0.005/hr (~$3.60/month) even while attached | Use the instance's public DNS name. If a stable address is genuinely needed, accept the charge knowingly. |
+| **Multi-AZ RDS / read replicas** | Doubles database cost | Not applicable — see §4.1. |
+| **EKS** | ~$244/month all-in (§13.7) | §2. |
+
+### 4.1 The append-only invariant, and why it does not require RDS
+
+> **Revised.** An earlier version of this document recommended RDS over a Postgres container. That
+> reasoning was sound but was written without a budget constraint. Under a $200 ceiling the
+> recommendation changes; the invariant does not.
+
+**The invariant, unchanged.** Step 3's core guarantee is that `patient_memory_event` is **append-only**
+— corrections and trust-tier changes are new rows, never edits. The Step 3 dev spec states this is
 *"enforced at the DB layer, not just app logic — revoke `UPDATE`/`DELETE` grants on this table for the
-application role"* (§2.1), and its guardrail regression tests (§6.3) require that a raw SQL `UPDATE`
-or `DELETE` from the application role **fails at the database permission level**, not merely that the
+application role"* (§2.1), and its guardrail regression tests (§6.3) require that a raw SQL `UPDATE` or
+`DELETE` from the application role **fails at the database permission level**, not merely that the
 application avoids issuing one.
 
-That requires a dedicated least-privilege application role, separate from the master user, with
-`UPDATE`/`DELETE` explicitly revoked on that table:
+This is demo-critical. "The database rejects it" is a materially stronger claim than "our code does not
+do it," and the append-only guarantee is one of the specific things the memory engine is evaluated on.
+
+**Why I originally reached for RDS.** A throwaway container makes the grant setup easy to lose
+*silently*: it typically lives in a `docker-entrypoint-initdb.d` script, which **only runs when the
+data directory is empty** — so it no-ops on every restart with an existing volume — or it vanishes
+entirely on a `docker compose down -v` during debugging. The failure mode is nasty: the guardrail test
+passes on the laptop where someone applied grants by hand, and fails on the instance where nobody did.
+
+**Why that no longer justifies the cost.** The risk is real but it is **mitigable for free**, and the
+mitigation is better engineering regardless of budget: *apply the grants in the migration path, not an
+init script.*
 
 ```sql
--- Illustrative. Runs once, after migrations, as the master user.
-CREATE ROLE mediscribe_app LOGIN PASSWORD '<from-parameter-store>';
+-- backend/alembic/grants.sql — idempotent, applied on EVERY deploy by the `migrate` service (§5)
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'mediscribe_app') THEN
+    CREATE ROLE mediscribe_app LOGIN PASSWORD :'app_password';
+  END IF;
+END $$;
+
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO mediscribe_app;
 REVOKE UPDATE, DELETE ON patient_memory_event FROM mediscribe_app;   -- the invariant
 -- conflict_log stays mutable by design (Step 3 spec §2.3 — status transitions are administrative state)
 ```
 
-Note that Alembic must run as the **master user**, not `mediscribe_app` — a role that cannot `DELETE`
-from `patient_memory_event` also cannot cleanly roll a migration back.
+Because `migrate` runs on every `docker compose up -d` (§5.1), the grants are **re-asserted on every
+deploy**. A wiped volume gets a fresh database *and* fresh grants in the same step. The silent-loss
+failure mode is designed out rather than paid around.
 
-A throwaway Postgres container makes this grant setup easy to lose: it lives in an init script that
-silently no-ops when the volume already exists, or it vanishes entirely on a `docker compose down -v`
-during debugging. The failure is silent — the append-only test passes locally where someone ran the
-grants by hand, and fails on the deployed instance where nobody did. **This is a demo-critical
-invariant**: the append-only guarantee is one of the specific things the memory engine is being
-evaluated on, and "we enforce it in application code" is a materially weaker claim than "the database
-rejects it."
+Two further safeguards, both cheap:
 
-RDS gives us a database whose lifecycle is independent of `docker compose down`, with the role setup
-applied once and a snapshot to restore from.
+1. **The Step 3 §6.3 guardrail test runs in CI** — it attempts a raw `UPDATE` on `patient_memory_event`
+   as `mediscribe_app` and asserts it fails. A missing grant becomes a red build, not a demo surprise.
+2. **The pre-demo smoke check re-runs it against the deployed instance** (§10.5).
 
-**[engineering decision]** `db.t4g.micro` (2 vCPU burstable, 1 GB) is sufficient for demo data volume;
-`db.t4g.small` (2 GB) if seeding turns out to be slow. Postgres 16, single-AZ, **not** publicly
-accessible, in the same VPC as the instance, reachable only from the EC2 security group.
+**Roles.** Alembic and `grants.sql` run as the **superuser**; the application connects as
+`mediscribe_app`. This is why §7.3 carries two connection strings. A role that cannot `DELETE` from
+`patient_memory_event` also cannot cleanly roll a migration back, so the migrator must not be the app
+role — that part is unchanged from the RDS design, and it is why switching between the two is only a
+`DATABASE_URL` change.
+
+**[engineering decision]** Postgres 16 container, named volume, `mem_limit: 512m`. Back the demo state
+up with `pg_dump` to S3 before judging (§13.6) — that replaces the RDS snapshot, costs cents, and takes
+one command.
+
+**When to switch back to RDS.** If the budget turns out to have headroom (§13.2) and you want managed
+snapshots and a database that survives instance termination, `db.t4g.micro` single-AZ is ~$14/month.
+Because the grant mechanism is identical either way, switching is a `DATABASE_URL` change and nothing
+more. Keep that door open; do not walk through it by default.
 
 ### 4.2 EC2 instance sizing — driven by worker memory, not CPU
 
@@ -239,24 +278,48 @@ scispaCy into the process and keeps them there.
 | BioClinicalBERT (BERT-base, ~110M params, fp32) | ~450 MB weights + activation overhead |
 | scispaCy / spaCy pipeline | ~300 – 600 MB depending on model |
 | Tokenizers, Celery, app code, headroom | ~500 MB |
-| **Realistic worker RSS** | **~2.5 – 3.5 GB** |
+| **Realistic worker RSS, `--concurrency=1`** | **~2.5 – 3.5 GB** |
 
-Add `api` (~0.5–1 GB), `frontend` (~0.5–1 GB), `redis` (~0.25 GB), `caddy` (~64 MB), plus the host OS
-and Docker daemon, and the floor is around 6–7 GB.
+**Celery concurrency multiplies this, and that is the sizing trap.** Celery's default prefork pool
+forks N child processes. Copy-on-write shares the model pages briefly, but PyTorch writes into those
+tensors during inference and CoW breaks, so in steady state **each child holds its own copy of the
+model**. `--concurrency=2` means roughly 5–7 GB of worker, not 3.
 
-**Recommendation: `t3.xlarge` (4 vCPU, 16 GB).** **[engineering decision]**
+Run **`--concurrency=1`**. At five sequential demo requests there is nothing to parallelise, and it is
+the difference between fitting on an 8 GB box and not.
 
-- `t3.large` (2 vCPU, 8 GB) is the absolute floor and leaves almost no headroom. A second concurrent
-  upload during judging can push the worker into the OOM killer.
+Budget for: `worker` 4 GB, `api` 0.75 GB, `frontend` 0.75 GB, `postgres` 0.5 GB, `redis` 0.25 GB,
+`caddy` 64 MB — about 6.3 GB of containers, plus ~1 GB for the host OS and Docker daemon.
+
+**Recommendation: `t3.large` (2 vCPU, 8 GB), stopped when not in use.** **[engineering decision]**
+Revised down from `t3.xlarge` — at $0.083/hr it is half the cost, and with `--concurrency=1` the memory
+fits. The instance type matters far less than the uptime discipline in §13.
+
+| Option | $/hr | 80 hrs (realistic total) | Always-on month | Verdict |
+|---|---|---|---|---|
+| `t3.medium` (2 vCPU, 4 GB) | 0.042 | $3.33 | $30 | **Too small.** The worker alone needs 3 GB+. Will OOM. |
+| **`t3.large` (2 vCPU, 8 GB)** | 0.083 | **$6.66** | $61 | **Recommended.** Fits with `--concurrency=1`. |
+| `t3.xlarge` (4 vCPU, 16 GB) | 0.166 | $13.31 | $121 | Only if a rehearsal shows real memory pressure. |
+
+- **Fallback if 8 GB proves tight:** first drop the `frontend` container by serving a Next.js static
+  export directly from Caddy (§6) — that frees ~750 MB for free. Resize the instance only if that is
+  not enough. Resizing is a stop/change-type/start, about two minutes, so this is a reversible decision
+  and not worth agonising over up front.
 - `t3` instances are **burstable** — sustained inference can exhaust CPU credits and throttle you
-  mid-demo. If that is observed during a rehearsal, move to `m5.xlarge` (4 vCPU, 16 GB, non-burstable).
-- **No GPU.** BERT-base CPU inference on short clinical text is fast enough at this concurrency, and a
-  GPU instance costs roughly ten times as much for no demo-visible benefit.
+  mid-demo. Watch `CPUCreditBalance` during a rehearsal. If it drains, `m5.large` (2 vCPU, 8 GB,
+  non-burstable) is ~$0.096/hr.
+- **No GPU.** BERT-base CPU inference on short clinical text is fast enough at this concurrency, and
+  the cheapest GPU instance is roughly $0.50/hr — a quarter of the entire budget for a month of idling.
 
-**Root volume: 50 GB gp3, not the 8 GB default.** **[engineering decision]** The worker image is large
-(§6) — with the previous image retained for rollback, plus Docker layer cache, plus logs, an 8 GB root
-volume fills partway through the second deploy. A full disk on demo day looks exactly like a broken
-application and takes far longer to diagnose than it should.
+**Root volume: 30 GB gp3, not the 8 GB default.** **[engineering decision]** Revised down from 50 GB.
+Realistic usage is ~12 GB (OS and Docker ~3 GB, worker image ~4 GB, api ~1 GB, frontend ~0.5 GB, plus
+rollback tags). Rollback tags are far cheaper on disk than they look — a previous image built from the
+same base shares every layer except the application code, so a second tag adds ~100 MB, not another
+4 GB. 30 GB gives roughly 2.5× headroom.
+
+**EBS bills while the instance is stopped** — 30 GB is $2.40/month whether or not the box is running.
+It is the one line item that uptime discipline does *not* reduce, which is the argument for 30 rather
+than 50. An 8 GB root volume still fills partway through the second deploy; do not economise below 30.
 
 ---
 
@@ -269,8 +332,9 @@ Six services. Each is separate for a stated reason.
 | `api` | FastAPI, stateless. Must stay responsive while inference runs. Scaled and restarted independently. |
 | `worker` | Celery. Extraction → NLP → validation. BioClinicalBERT lives here. Isolated so a model OOM kills the worker, not the API — the UI keeps responding and reports the job as `FAILED` instead of the whole site going down. |
 | `frontend` | Next.js. Different runtime (Node, not Python), different build, different failure modes. |
+| `postgres` | System of record (§4.1). Standard image, named volume, no build. |
 | `redis` | Broker. Standard image, no build. |
-| `migrate` | **One-shot.** Runs Alembic, exits. Not a long-running service, and *not* run on API startup — see below. |
+| `migrate` | **One-shot.** Runs Alembic **and re-asserts the append-only grants** (§4.1), then exits. Not a long-running service, and *not* run on API startup — see below. |
 | `caddy` | Reverse proxy (§6). |
 
 ### 5.1 Why `migrate` is a one-shot service and not API startup code
@@ -297,12 +361,33 @@ x-logging: &default-logging
     awslogs-create-group: "true"
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: mediscribe
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    mem_limit: 512m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mediscribe"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging: *default-logging
+
   migrate:
     image: ${ECR_REGISTRY}/mediscribe-api:${IMAGE_TAG}
-    command: ["alembic", "upgrade", "head"]
+    # migrations THEN grants — grants reference tables the migration creates (§4.1)
+    command: ["sh", "-c", "alembic upgrade head && psql $$DATABASE_URL -v app_password=$$APP_DB_PASSWORD -f /app/alembic/grants.sql"]
     environment:
-      # master user — a least-privilege role cannot roll a migration back (§4.1)
+      # superuser — a least-privilege role cannot roll a migration back (§4.1)
       DATABASE_URL: ${DATABASE_URL_MIGRATOR}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: "no"                 # one-shot: run, exit, stay exited
     logging: *default-logging
 
@@ -321,7 +406,7 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-    mem_limit: 1g
+    mem_limit: 768m
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/readyz"]
@@ -333,7 +418,8 @@ services:
 
   worker:
     image: ${ECR_REGISTRY}/mediscribe-worker:${IMAGE_TAG}
-    command: ["celery", "-A", "app.core.celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    # concurrency=1 — each prefork child holds its own copy of BioClinicalBERT (§4.2)
+    command: ["celery", "-A", "app.core.celery_app", "worker", "--loglevel=info", "--concurrency=1"]
     environment:
       DATABASE_URL: ${DATABASE_URL_APP}
       REDIS_URL: redis://redis:6379/0
@@ -346,7 +432,7 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-    mem_limit: 5g               # BioClinicalBERT + scispaCy; see §4.2 and the OOM note below
+    mem_limit: 4g               # BioClinicalBERT + scispaCy; see §4.2 and the OOM note below
     restart: unless-stopped
     logging: *default-logging
 
@@ -354,7 +440,7 @@ services:
     image: ${ECR_REGISTRY}/mediscribe-frontend:${IMAGE_TAG}
     environment:
       NODE_ENV: production
-    mem_limit: 1g
+    mem_limit: 768m             # or delete this service entirely — static export served by Caddy (§6)
     restart: unless-stopped
     logging: *default-logging
 
@@ -382,7 +468,11 @@ services:
 
 volumes:
   caddy_data:
+  pgdata:          # never `docker compose down -v` on the instance — that is the demo database
 ```
+
+**Total `mem_limit` = 6.3 GB on an 8 GB box**, leaving ~1.7 GB for the host OS and Docker daemon.
+That is deliberate and has little slack — see §5.3.
 
 ### 5.3 Memory limits — read this part
 
@@ -391,12 +481,17 @@ killed by the kernel; Docker restarts it; the Celery task that was running is lo
 job sits in `NLP_PROCESSING` forever with no error, because nothing got the chance to write a `FAILED`
 status. You will look for a bug in the pipeline code and it will not be there.
 
-- Set `worker` `mem_limit` to **at least 4 GB**, 5 GB recommended on a 16 GB instance.
+- Set `worker` `mem_limit` to **at least 4 GB**, and keep `--concurrency=1` (§4.2). Raising concurrency
+  without raising memory is the single most likely way to break the demo.
 - Confirm the limits leave headroom: the sum of all `mem_limit` values must be comfortably under
-  instance RAM, because the host OS and Docker daemon need their share.
+  instance RAM, because the host OS and Docker daemon need their share. On `t3.large` the budget in
+  §5.2 leaves ~1.7 GB, which is enough but not generous.
 - `docker stats` during a rehearsal upload tells you the real number in about thirty seconds. Do this
   once, before demo day, with a realistic multi-page PDF.
 - If you see exit code **137**, that is the OOM killer. It is not a Python bug.
+- **Never `docker compose down -v` on the instance.** `-v` deletes named volumes, which now includes
+  `pgdata` — the demo database. Use `docker compose down` or `restart`. The grants survive a wipe
+  (§4.1); the patient data does not.
 
 ### 5.4 Restart policies
 
@@ -412,7 +507,7 @@ permit `logs:CreateLogStream` and `logs:PutLogEvents`.
 
 **[engineering decision]** If CloudWatch proves fiddly under time pressure, fall back to
 `json-file` with `max-size: 10m, max-file: 3` — but set those options explicitly. The default
-`json-file` driver has **no rotation**, and an unbounded log file on a 50 GB volume is a slow-motion
+`json-file` driver has **no rotation**, and an unbounded log file on a 30 GB volume is a slow-motion
 disk-full failure. Losing logs when a container dies is the cost of this fallback; take it knowingly.
 
 ---
@@ -505,12 +600,17 @@ Least privilege — scope to specific resources, not `*`:
 ### 7.3 Parameters
 
 ```
-/mediscribe/demo/gemini_api_key      SecureString
-/mediscribe/demo/db_url_app          SecureString   # least-privilege role (§4.1)
-/mediscribe/demo/db_url_migrator     SecureString   # master user, migrations only
-/mediscribe/demo/jwt_signing_key      SecureString
-/mediscribe/demo/s3_bucket            String
+/mediscribe/demo/gemini_api_key            SecureString
+/mediscribe/demo/db_url_app                SecureString   # least-privilege role (§4.1)
+/mediscribe/demo/db_url_migrator           SecureString   # superuser, migrations + grants only
+/mediscribe/demo/postgres_superuser_pw     SecureString
+/mediscribe/demo/app_db_password           SecureString   # password for the mediscribe_app role
+/mediscribe/demo/jwt_signing_key           SecureString
+/mediscribe/demo/s3_bucket                 String
 ```
+
+Parameter Store **Standard** parameters are free (Advanced are $0.05/parameter/month). Seven standard
+parameters cost nothing; do not enable Advanced.
 
 **The JWT signing key must be generated, not chosen.** `openssl rand -hex 32`. A guessable signing key
 means forged tokens, and a placeholder like `"changeme"` surviving into the demo is the kind of thing
@@ -548,10 +648,17 @@ it is manageable if you expect it:
   layer, above the application code copy, so routine code changes reuse the cached model layer and
   redeploys are fast. If the model download sits below `COPY . .`, every code change re-downloads
   gigabytes — a slow, avoidable, self-inflicted wound.
-- Keep ECR in the **same region** as the instance. Cross-region image pulls are slower and incur data
-  transfer charges.
-- Keep the previous image tag on disk for rollback (§9.4) — this is part of why the root volume is
-  50 GB (§4.2).
+- Keep ECR in the **same region** as the instance. Same-region pulls to EC2 are **free**; cross-region
+  pulls are slower *and* incur data-transfer charges. This is a real budget item, not just latency.
+- Keep the previous image tag on disk for rollback (§10.4). Cheap — a rollback tag shares every layer
+  except application code (§4.2).
+- **Set an ECR lifecycle policy** to keep the last 5 images per repository and expire the rest.
+  Untagged layers accumulate silently at $0.10/GB-month, and 4 GB images make that add up:
+
+```json
+{"rules":[{"rulePriority":1,"selection":{"tagStatus":"any","countType":"imageCountMoreThan",
+ "countNumber":5},"action":{"type":"expire"}}]}
+```
 
 ```dockerfile
 # worker Dockerfile — illustrative, layer order is the point
@@ -685,7 +792,7 @@ curl -fsS localhost/api/readyz && echo "rolled back OK"
 ```
 
 Roughly thirty seconds if the previous image is still on disk — which is why we do not prune images
-during the event and why the root volume is 50 GB (§4.2).
+during the event and why the root volume is 30 GB rather than the 8 GB default (§4.2).
 
 **Know the last-good SHA before you need it.** Write it on the whiteboard after the final rehearsal.
 Looking it up in the Actions history while judges wait is not a two-minute operation.
@@ -706,6 +813,12 @@ curl -fsS localhost/api/healthz          # 200
 curl -fsS localhost/api/readyz           # 200 — DB and Redis both reachable
 docker stats --no-stream                 # worker well under its mem_limit
 df -h /                                  # disk not near full
+
+# The append-only invariant, against the DEPLOYED database (§4.1).
+# This MUST fail with a permission error. If it succeeds, the grants did not apply.
+docker compose exec api psql "$DATABASE_URL_APP" \
+  -c "UPDATE patient_memory_event SET normalized_concept='tampered' WHERE true;" \
+  && echo "INVARIANT BROKEN — grants missing" || echo "append-only enforced OK"
 ```
 
 Then the application path, through the UI as a judge would:
@@ -766,10 +879,12 @@ decision in §2 is visibly a choice rather than an omission.
 | `caddy` | ALB Ingress Controller + ACM certificate |
 | EC2 instance role | **IRSA** — per-ServiceAccount IAM roles, so `worker` gets Textract and `api` does not |
 | `redis` container | ElastiCache, or a Redis chart if it stays in-cluster |
-| RDS, S3 | **Unchanged.** Both are already external, which is exactly why the migration is small |
+| `postgres` container | **RDS** — a container on a node is not acceptable in a cluster. One `DATABASE_URL` change (§4.1) |
+| S3 | **Unchanged.** Already external, which is exactly why the migration is small |
 
-RDS and S3 being unchanged is the point of §11 — the stateful parts are already outside the compute
-layer, so moving compute is a compute-only problem.
+S3 being unchanged is the point of §11 — uploads already live outside the compute layer, so moving
+compute is a compute-only problem. The Postgres container is the one piece that must become managed,
+and §4.1 deliberately kept that a connection-string change rather than a code change.
 
 ### 12.2 Illustrative manifests
 
@@ -833,6 +948,10 @@ spec:
 
 Concrete triggers. If none of these is true, §2 stands.
 
+**Note the budget precondition:** at ~$244/month (§13.7) EKS is not affordable on a $200 credit under
+*any* of the triggers below. Each of them would first require a funded account — so treat "who is
+paying" as part of the trigger, not an afterthought.
+
 1. **A rubric, mentor, or faculty requirement** naming Kubernetes as an evaluation criterion. Not
    assumed — stated, by someone who evaluates us.
 2. **GPU-backed worker replicas under concurrent load** — if BioClinicalBERT throughput becomes a real
@@ -849,56 +968,149 @@ tempting and unexamined instinct, and acting on it would repeat exactly the reas
 
 ---
 
-## 13. Cost Note
+## 13. Cost and Budget Governance
 
-**Order of magnitude only. Verify current pricing** — rates vary by region and change. Figures below
-are indicative for a low-cost region, in USD.
+**Ceiling: $200 in AWS credits, total.** Not per month — total. **Order-of-magnitude figures only;
+verify current pricing**, which varies by region and changes.
 
-| Item | Rate (approx.) | 3-day demo window | Monthly if left running |
+### 13.1 What actually threatens the budget
+
+The instinct under a budget constraint is to pick a smaller instance. That is the *wrong lever* here,
+and getting this right is most of the savings:
+
+| Lever | Saving | Notes |
+|---|---|---|
+| **Stopping the instance when nobody is using it** | **~$54/month** | `t3.large` always-on is $61/month; run 80 hours and it is $6.66. **This is the dominant lever — roughly 8× the instance-size decision.** |
+| Choosing `t3.large` over `t3.xlarge` | ~$7 over the project | Real but secondary. Do it, then stop worrying about it. |
+| Postgres container instead of RDS (§4.1) | ~$14/month | Meaningful over a multi-month project. |
+| Avoiding NAT / ALB / EIP (§4.0) | ~$52/month | These cost the same whether you use them or not. |
+
+**The EC2 instance is not a development environment.** Developers run `docker compose up` on their own
+laptops against a local Postgres. The instance exists for integration rehearsals and the demo. That is
+realistically 60–100 hours of uptime across the whole project — not 2,000.
+
+```bash
+# End of every session. Make it a habit; it is the whole budget strategy.
+aws ec2 stop-instances --instance-ids <instance-id>
+```
+
+Stopped instances bill **$0 for compute** — only the EBS volume (§4.2) continues, at $2.40/month.
+
+### 13.2 Revised estimate
+
+Assuming a 3-month project, ~100 hours of instance uptime, `t3.large`, Postgres in a container:
+
+| Item | Basis | 3-month total |
+|---|---|---|
+| EC2 `t3.large` | $0.083/hr × 100 hrs | ~$8 |
+| EBS 30 GB gp3 | $2.40/mo × 3 (bills while stopped) | ~$7 |
+| S3 | demo volume | <$1 |
+| ECR, lifecycle policy in place (§8.1) | ~15 GB × $0.10/GB-mo | ~$5 |
+| Textract, bounded (§13.4) | see below | ~$5 |
+| CloudWatch Logs, 7-day retention | low volume | ~$2 |
+| Parameter Store (Standard) | free | $0 |
+| Data transfer out | demo volume | ~$2 |
+| **Total** | | **~$30 of $200** |
+
+That leaves roughly $170 of headroom, which is the point: **the architecture is not what threatens the
+budget — forgetting to stop things is.** A single `t3.xlarge` left running for two months is $243 and
+the project is over.
+
+Contingencies the headroom comfortably covers, should you want them: RDS for demo month (~$14),
+`t3.xlarge` if rehearsals show memory pressure (+$8 at these hours), or a Route 53 hosted zone
+($0.50/month).
+
+### 13.3 Guardrails — set these up on day one, not after the first surprise
+
+1. **AWS Budgets alert at $50, $100 and $150** (25% / 50% / 75%). Email the whole team, not one person.
+2. **A Budgets *action* that stops EC2 instances at $150.** This is the safety net that makes the
+   difference between overspending and losing the project — it acts even if nobody reads the email.
+3. **A billing alarm on forecasted spend**, not just actual. Forecast catches a runaway on day two
+   rather than day twenty.
+4. **CloudWatch Logs retention: 7 days.** The default is never-expire.
+5. **ECR lifecycle policy** (§8.1).
+6. **Check the Cost Explorer weekly.** Five minutes, every Monday, one named owner.
+7. **Verify the credit expiry date.** Credits typically expire on a fixed date regardless of balance —
+   if they expire before the event, that is a planning problem you want to find now (§14).
+
+### 13.4 Textract — the one service that can surprise you
+
+| API | Rate | 200 pages | 1,000 pages |
 |---|---|---|---|
-| EC2 `t3.xlarge` | ~$0.17/hr | ~$12 | ~$120 |
-| RDS `db.t4g.micro`, single-AZ | ~$0.02/hr | ~$1.50 | ~$15 |
-| EBS 50 GB gp3 | ~$0.08/GB-mo | ~$0.40 | ~$4 |
-| S3 | negligible at demo volume | <$1 | <$1 |
-| ECR (~8 GB across tags) | ~$0.10/GB-mo | ~$0.10 | ~$0.80 |
-| Textract | ~$1.50/1k pages (text detection) | <$2 | — |
-| Gemini API | per-token | <$5 | — |
-| CloudWatch Logs | ~$0.50/GB ingested | <$1 | — |
-| **Total** | | **roughly $20–25** | **roughly $140–160** |
+| `DetectDocumentText` | ~$1.50/1k pages | ~$0.30 | ~$1.50 |
+| `AnalyzeDocument` (FORMS + TABLES) | ~$50/1k pages | ~$10 | **~$50** |
 
-**Textract has a large price spread** — forms-and-tables analysis (`AnalyzeDocument`) costs
-substantially more per page than plain text detection (`DetectDocumentText`). At demo volume the
-absolute difference is small, but confirm which API the Step 1 pathway calls before running a bulk
-test. See the open decision in §14.
+`AnalyzeDocument` is roughly **33× more expensive per page**. A careless bulk test — a loop over a few
+hundred scanned pages, or a retry storm on a failing job — could consume a quarter of the budget in an
+afternoon.
 
-### 13.1 Tear down after judging
+- Default to `DetectDocumentText` (see the open decision in §14).
+- **Cap the test corpus** at a documented page count. Nobody runs a bulk extraction test without saying
+  so in the team channel first.
+- **Put a retry limit on Textract calls.** An unbounded retry loop against a failing document bills
+  every attempt.
 
-In this order:
+### 13.5 The AWS credit does **not** cover Gemini
 
-1. **Stop or terminate the EC2 instance** — the largest line item by far.
-2. **Take a final RDS snapshot, then delete the instance.** The snapshot is cents per month and lets
-   you restore the exact demo state later. Deleting without a snapshot loses the demo data
-   irrecoverably.
-3. **Delete unused ECR image tags** — keep the demo-day tag.
-4. **Leave S3 alone** — demo volume costs under a dollar and the source documents are useful evidence.
-5. **Set a billing alarm now, not later.** ~$50/month is a reasonable threshold. A forgotten instance
-   running for a month is the classic student AWS bill, and it is entirely avoidable.
+**Gemini is billed by Google, not AWS.** The $200 AWS credit does not apply to it, and Gemini usage is
+therefore a **separate budget with a separate owner and a separate payment method**.
 
-### 13.2 What EKS would have added
+This matters because Gemini is on the critical path in three places — VLM handwriting extraction, the
+dual-run second pass on low-confidence fields, and contextualization plus document generation. A
+suspended Gemini key breaks the demo exactly as thoroughly as a stopped instance.
 
-Supporting the §2 decision:
+- Confirm whether the team is on Google's free tier (rate-limited) or paid billing.
+- **The dual-run second pass doubles Gemini calls** for fields in the 0.80–0.89 confidence band, by
+  design. Factor that into any quota estimate.
+- Rate limits, not cost, are the likelier failure at this scale — a free-tier quota exhausted during
+  rehearsal will also be exhausted during judging. See §14.
+
+### 13.6 Tear down after judging
+
+In order:
+
+1. **`pg_dump` the demo database to S3.** This replaces the RDS snapshot (§4.1) and is the only copy of
+   the demo state. One command, cents per month to keep.
+2. **Stop the EC2 instance.** Stop, not terminate, until you are certain nothing further is needed —
+   stopped costs only the EBS volume.
+3. **Once certain: terminate, and confirm the EBS volume is deleted.** Orphaned volumes from terminated
+   instances keep billing indefinitely and are easy to miss.
+4. **Delete unused ECR tags** — the lifecycle policy handles this if configured.
+5. **Leave S3 alone.** Demo volume costs under a dollar and the source documents are useful evidence.
+6. **Check for orphans:** unattached EBS volumes, unattached Elastic IPs, old snapshots. Cost Explorer,
+   filtered to the last week, shows anything still billing.
+
+### 13.7 What EKS would have cost
+
+Supporting the §2 decision, now decisively:
 
 | Item | Approx. monthly |
 |---|---|
-| EKS control plane | ~$73 (~$0.10/hr, charged whether or not anything runs) |
-| Worker nodes (2 × `t3.large` for scheduling headroom) | ~$120 |
+| EKS control plane | ~$73 — charged hourly whether or not any workload runs |
+| Worker nodes (2 × `t3.large` for scheduling headroom) | ~$121 |
 | NAT gateway (private node egress) | ~$33 + data transfer |
 | Application Load Balancer | ~$16 + LCU charges |
-| **Additional** | **~$240/month over the Compose setup** |
+| **Total** | **~$244/month** |
 
-Roughly **three times the cost** — before counting engineering hours on IRSA, ingress, and probe
-tuning, which is the larger expense at this team size. For a workload of five sequential requests, the
-cost comparison and the risk comparison point the same way.
+**The entire $200 credit would be consumed in about 25 days** — by infrastructure serving five
+sequential requests, before any application work, and before counting the engineering hours on IRSA,
+ingress and probe tuning. The Compose setup costs roughly $30 for the whole project.
+
+The cost comparison, the risk comparison and the opportunity-cost argument all point the same way. §2
+was already the right call on engineering grounds; the budget makes it the only viable one.
+
+### 13.8 Considered and rejected
+
+Recorded so nobody spends a day rediscovering these:
+
+| Option | Why not |
+|---|---|
+| **Spot instances** (~70% cheaper) | Two-minute interruption notice. Fine for a build box, unacceptable for a demo — and the saving on ~100 hours is about $5. Not worth the risk. |
+| **Graviton `t4g.large`** (~20% cheaper) | Requires arm64 images. GitHub Actions runners are x86, so this means QEMU cross-builds (3–5× slower) or ARM runners. Saves ~$1.50. Not worth the build complexity. |
+| **Reserved Instances / Savings Plans** | 1–3 year commitments. Absurd for a hackathon, and they cannot be cancelled. |
+| **Free-tier `t3.micro`** | 1 GB RAM. The worker needs 3 GB+ (§4.2). No amount of tuning fits BioClinicalBERT into it — do not spend a day trying. |
+| **Fargate instead of EC2** | Per-second billing sounds cheaper, but 4 GB tasks running during rehearsals cost more than a stopped EC2 instance, and it adds task definitions and a load balancer. |
+| **Skipping AWS entirely, demoing on a laptop** | Genuinely free, and a real fallback if credits run dry. Rejected as the *default* because the SRS specifies AWS, S3 and Textract need AWS regardless, and judges may want a URL. Keep it in your pocket. |
 
 ---
 
@@ -917,6 +1129,10 @@ undecided item on demo morning is a decision made badly.
 | 6 | **Is the demo database reseeded between judging rounds?** | If judges mutate state (approve facts, resolve conflicts), round two starts from a different state than round one. Reseeding needs a script and a runbook step; not reseeding needs a rehearsal that accounts for drift. | Step 3 / M3 owner |
 | 7 | **Next.js as an SSR Node server, or static export behind Caddy?** | Changes the `frontend` container, its memory limit, and whether server-side API calls exist at all. Affects §5 and §6. | Frontend owner |
 | 8 | **CI credentials: GitHub OIDC or static IAM access keys?** | OIDC is correct and takes an hour to wire. Static keys take ten minutes and are a long-lived credential in GitHub. A real trade-off under time pressure (§9.2). | Team lead |
+| 9 | **When do the $200 credits expire, and is that before or after the event?** | Credits typically expire on a fixed date regardless of remaining balance. If they lapse before the final round, the whole plan needs re-costing — and that is a problem to find now, not in the last week (§13.3). | Team lead — **answer this first** |
+| 10 | **Is the $200 one shared account for all six developers, or per person?** | Changes the effective budget by 6×, and determines whether developers need IAM users in a shared account with scoped permissions. Everything in §13 assumes **one shared account**. | Team lead |
+| 11 | **Gemini: free tier or paid billing, and who owns that budget?** | Not covered by the AWS credit (§13.5). Free-tier rate limits exhausted during rehearsal will also be exhausted during judging, and the dual-run second pass doubles calls in the 0.80–0.89 confidence band. | AI/NLP owner + team lead |
+| 12 | **Who is the named owner of the weekly Cost Explorer check?** | A guardrail with no owner is not a guardrail (§13.3). One name, not "the team". | Team lead |
 
 ---
 
@@ -927,7 +1143,7 @@ undecided item on demo morning is a decision made badly.
 | SRS §8 (architecture), §20 (AWS/queue/worker), §24 (security), §26 (deployment/CI-CD) | Baseline topology, job states, security posture, CI requirements |
 | `hackathon-structure-and-endpoints.md` | Simplified structure; async helper **superseded** (§3.3); Streamlit UI **superseded** (§3.4) |
 | `api-endpoint-contracts.md` | Schemas retained as the frozen contract; four-service topology **superseded** (§3.2) |
-| `step3-patient-memory-engine-dev-spec.md` §2.1, §6.3, §6.4 | The RDS / DB-grant justification (§4.1) and the demo smoke check (§10.5) |
+| `step3-patient-memory-engine-dev-spec.md` §2.1, §6.3, §6.4 | The append-only DB-grant design (§4.1) and the demo smoke check (§10.5) |
 | Design PDFs — Research Gap, Input Processing, Clinical NLP, Patient Memory Engine, SOAP/Discharge | Model inventory (BioClinicalBERT, scispaCy, Gemini 2.5 Pro VLM) driving worker sizing (§4.2) and the artifact strategy (§8); Textract-vs-Gemini pathway split (§4) |
 | `docs/structure-decisions.md` | Repository layout; frontend decision (§3.4); refines async decision 4 (§3.3) |
 
