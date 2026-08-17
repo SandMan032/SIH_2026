@@ -188,7 +188,7 @@ on demo morning.
 | **Textract** | OCR for the **typed-document pathway only** | Handwritten and multilingual input route to Gemini 2.5 Pro VLM instead, per the Input Processing design and `api-endpoint-contracts.md` §1.1–1.3. Textract is not asked to read handwriting. |
 | **SSM Parameter Store** (SecureString) | Gemini API key, DB credentials, JWT signing key | Free at our volume; Secrets Manager (~$0.40/secret/month) is equally fine and adds rotation we will not use. **[engineering decision]** Either is acceptable — pick one and be consistent. |
 | **CloudWatch Logs** | Container logs shipped off the box | So a crashed container's logs survive the crash (§8.2). Set a **retention policy** (7 days) — the default is "never expire", which bills forever. |
-| **ACM + Route 53** | TLS certificate and DNS, *if* a domain is used | Optional — see the open decision in §14. ACM certificates are free; a Route 53 hosted zone is $0.50/month. Without a domain, the demo runs over plain HTTP on the instance's public DNS. |
+| **ACM + Route 53** | TLS certificate and DNS, *if* a domain is used | Optional — see the open decision in §15. ACM certificates are free; a Route 53 hosted zone is $0.50/month. Without a domain, the demo runs over plain HTTP on the instance's public DNS. |
 
 ### 4.0 Services we are deliberately **not** using
 
@@ -1031,7 +1031,7 @@ Contingencies the headroom comfortably covers, should you want them: RDS for dem
 5. **ECR lifecycle policy** (§8.1).
 6. **Check the Cost Explorer weekly.** Five minutes, every Monday, one named owner.
 7. **Verify the credit expiry date.** Credits typically expire on a fixed date regardless of balance —
-   if they expire before the event, that is a planning problem you want to find now (§14).
+   if they expire before the event, that is a planning problem you want to find now (§15).
 8. **A nightly scheduled auto-stop.** The Budgets action in item 2 catches a runaway at $150 — weeks
    too late. This catches "we forgot to stop it on Tuesday" the same night, and it is the highest-value
    guardrail here because forgetting to stop the instance is the single largest budget risk (§13.1).
@@ -1065,7 +1065,7 @@ nothing. Pick one **today**; an unset guardrail protects nothing.
 hundred scanned pages, or a retry storm on a failing job — could consume a quarter of the budget in an
 afternoon.
 
-- Default to `DetectDocumentText` (see the open decision in §14).
+- Default to `DetectDocumentText` (see the open decision in §15).
 - **Cap the test corpus** at a documented page count. Nobody runs a bulk extraction test without saying
   so in the team channel first.
 - **Put a retry limit on Textract calls.** An unbounded retry loop against a failing document bills
@@ -1084,7 +1084,7 @@ suspended Gemini key breaks the demo exactly as thoroughly as a stopped instance
 - **The dual-run second pass doubles Gemini calls** for fields in the 0.80–0.89 confidence band, by
   design. Factor that into any quota estimate.
 - Rate limits, not cost, are the likelier failure at this scale — a free-tier quota exhausted during
-  rehearsal will also be exhausted during judging. See §14.
+  rehearsal will also be exhausted during judging. See §15.
 
 ### 13.6 Tear down after judging
 
@@ -1202,7 +1202,189 @@ sensitive workload that already has a home.
 
 ---
 
-## 14. Open Decisions
+## 14. Account Portability
+
+**Goal:** if one account's credits are exhausted, stand the whole estate up in another team member's
+account and continue, without a rewrite and without archaeology.
+
+### 14.0 One rule that keeps this legitimate
+
+**Each account must belong to a different real person, using their own identity and payment method.**
+Six developers with six personal AWS accounts is normal and fine. **One person registering multiple
+accounts to harvest repeated free-tier credits is a breach of the AWS Customer Agreement**, and the
+enforcement — account suspension, potentially mid-demo — would be far worse than running out of
+credits.
+
+So: *"we moved the project to Priya's account when mine ran dry"* is fine. *"I made six accounts"* is
+not. Keep it the first thing.
+
+### 14.1 Perspective first — you will probably not need this
+
+At ~$30 for three months (§13.2), **one $200 credit covers this project roughly six times over.** The
+realistic path to exhausting an account is not normal usage; it is a *mistake* — an instance left
+running for a month, a NAT gateway, a Textract loop.
+
+That has two consequences worth stating plainly:
+
+1. **The guardrails in §13.3 are the better investment.** They prevent the situation that migration
+   recovers from. Do those first.
+2. **Build portability, not multi-account orchestration.** What follows is a rehearsed *procedure*,
+   not a live multi-account architecture. Anything more elaborate — cross-account roles, an
+   organization, replicated state — is over-engineering for a risk that a nightly auto-stop mostly
+   eliminates.
+
+The good news is that everything portability requires is also just *reproducibility*, which is worth
+having anyway. Nothing below is wasted effort even if you never migrate.
+
+### 14.2 What must be true (mostly already is)
+
+| Requirement | Status |
+|---|---|
+| No hardcoded account IDs, ARNs, bucket names, or endpoints anywhere in code, Compose, or CI | Mostly satisfied by §7 — config comes from env vars. **Audit for it explicitly**, including in `.github/workflows/` |
+| Region identical across accounts | Keep the §15 region decision uniform — a different region changes AMI IDs and every ARN |
+| Images rebuildable from source | Yes — CI builds from the repo (§9). **Rebuild in the new account; do not copy images across accounts** |
+| Uploads in S3, not on local disk | Yes — §11 constraint 2 |
+| Database state exportable | Yes — `pg_dump` (§13.6) |
+| Secrets re-creatable, not recovered | Yes — §7. Most are regenerated; only the Gemini key carries over, and it is Google-side so account-independent |
+
+**Derive resource names from the account ID** so nothing collides and nothing needs editing:
+
+```bash
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+BUCKET="mediscribe-docs-${ACCOUNT_ID}"     # S3 names are globally unique — this makes them collision-proof
+```
+
+### 14.3 Bootstrap as a script, not a runbook
+
+This is the one piece of real work, and the only reason migration is otherwise hard: the estate must be
+creatable by **one idempotent script**, not by clicking through the console.
+
+`infra/bootstrap_account.sh` — run against any account, creates everything, safe to re-run:
+
+```bash
+#!/usr/bin/env bash
+# Stands up the full demo estate in whichever account the profile points at.
+set -euo pipefail
+: "${AWS_PROFILE:?set this}" "${AWS_REGION:?set this}"
+PROJECT=mediscribe
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+BUCKET="${PROJECT}-docs-${ACCOUNT_ID}"
+
+echo "Bootstrapping ${PROJECT} in account ${ACCOUNT_ID} / ${AWS_REGION}"
+
+# 1. S3 — private, encrypted, public access blocked (§4)
+aws s3api create-bucket --bucket "$BUCKET" --region "$AWS_REGION" \
+  --create-bucket-configuration LocationConstraint="$AWS_REGION" 2>/dev/null || true
+aws s3api put-public-access-block --bucket "$BUCKET" \
+  --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+aws s3api put-bucket-encryption --bucket "$BUCKET" \
+  --server-side-encryption-configuration \
+  '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+
+# 2. ECR + lifecycle policy (§8.1)
+for repo in api worker frontend; do
+  aws ecr create-repository --repository-name "${PROJECT}-${repo}" 2>/dev/null || true
+  aws ecr put-lifecycle-policy --repository-name "${PROJECT}-${repo}" \
+    --lifecycle-policy-text '{"rules":[{"rulePriority":1,"selection":{"tagStatus":"any",
+      "countType":"imageCountMoreThan","countNumber":5},"action":{"type":"expire"}}]}'
+done
+
+# 3. Secrets — GENERATED fresh per account, never copied (§7.3)
+put() { aws ssm put-parameter --name "/${PROJECT}/demo/$1" --value "$2" --type "$3" --overwrite; }
+put jwt_signing_key        "$(openssl rand -hex 32)" SecureString
+put postgres_superuser_pw  "$(openssl rand -hex 24)" SecureString
+put app_db_password        "$(openssl rand -hex 24)" SecureString
+put s3_bucket              "$BUCKET"                 String
+# Gemini key is Google-side and account-independent — supplied by the operator, not generated
+put gemini_api_key         "${GEMINI_API_KEY:?export this before running}" SecureString
+
+# 4. IAM instance role (§7.2), 5. security group, 6. EC2 instance,
+# 7. Budgets alarms + nightly auto-stop schedule (§13.3)
+#    ... same pattern: create-if-absent, always idempotent
+
+echo "Bootstrap complete. Bucket=${BUCKET}"
+```
+
+**[engineering decision]** Bash over Terraform. Terraform is the better tool in general, but its state
+file has to live *somewhere* — and a state file in the account you are migrating *away from* is exactly
+the coupling this section exists to avoid. Remote state per account, or local state passed between
+laptops, both add failure modes worth more than the tool is worth here. An idempotent script has no
+state to lose. If the project outlives the hackathon, Terraform is the right upgrade.
+
+### 14.4 State that must actually move
+
+Only two things. Everything else is regenerated.
+
+```bash
+# --- In the OLD account: export ---
+./infra/export_state.sh            # wraps the two commands below
+#   pg_dump "$DATABASE_URL_MIGRATOR" -Fc -f mediscribe-$(date +%F).dump
+#   aws s3 sync "s3://$OLD_BUCKET" ./s3-backup/ --profile old-account
+
+# --- In the NEW account: bootstrap, then import ---
+AWS_PROFILE=new-account ./infra/bootstrap_account.sh
+./infra/import_state.sh            # wraps:
+#   aws s3 sync ./s3-backup/ "s3://$NEW_BUCKET" --profile new-account
+#   docker compose up -d postgres && pg_restore -d "$DATABASE_URL_MIGRATOR" mediscribe-*.dump
+#   docker compose up -d           # migrate re-asserts the append-only grants (§4.1)
+```
+
+Sync S3 **via a laptop**, not cross-account bucket policies. At demo volume it is a few hundred
+megabytes, and setting up cross-account access is more work than the download.
+
+**Do not copy ECR images across accounts.** Point CI at the new account's registry and rebuild — the
+images are reproducible from source, and a cross-account ECR pull needs a repository policy you would
+then have to remember to remove.
+
+**The append-only grants re-apply automatically** because they live in the `migrate` one-shot (§4.1).
+This is a concrete payoff of that design: migrating accounts does not risk the invariant. Still run the
+§10.5 assertion afterwards.
+
+### 14.5 Switching CI and DNS
+
+| Thing | Action |
+|---|---|
+| GitHub Actions credentials | If OIDC (§9.2): add a trust policy in the new account, change the role ARN in one repository variable. If static keys: replace both secrets |
+| `ECR_REGISTRY` | One repository variable — `<new-account>.dkr.ecr.<region>.amazonaws.com` |
+| Demo URL | Changes if you use the EC2 public DNS. **If a domain is in play, keep the Route 53 zone in one "stable" account** and only repoint the A record — a $0.50/month hosted zone that survives every migration is the cheapest insurance here |
+| Local CLI | One named profile per account (`--profile mediscribe-a`). Never juggle default credentials during a migration |
+
+### 14.6 Rehearse it once, early
+
+**Migrating accounts for the first time during demo week is a disaster.** Do a full dry run in the
+first fortnight, while nothing is at stake:
+
+- [ ] Bootstrap account B from the script — nothing manual, nothing from memory
+- [ ] Export from A, import into B
+- [ ] Point CI at B, deploy, run the §10.5 smoke check including the append-only assertion
+- [ ] **Time it.** If it exceeds an hour, fix the script now rather than discovering the gap later
+- [ ] Write the actual measured duration into this document
+- [ ] Switch back to A and carry on
+
+The rehearsal's real output is not the ability to migrate — it is finding the three hardcoded things
+the audit in §14.2 missed. There will be some.
+
+### 14.7 Knowing when to switch
+
+Assign each account an owner and a position in the order **before you need it**:
+
+| Account | Owner | Role | Credit remaining |
+|---|---|---|---|
+| A | *(name)* | Primary — dev and demo | *(check weekly, §13.3)* |
+| B | *(name)* | Standby — rehearsed, bootstrapped | |
+| C | *(name)* | Reserve — untested | |
+
+Switch at **~$150 consumed** (75%), not at $200. Migrating with $50 of headroom is calm; migrating at
+zero means the instance is already stopped and possibly inaccessible, and Budgets data lags real usage
+by several hours.
+
+**Never run two accounts simultaneously "to be safe."** That doubles the burn and gives you two
+databases drifting apart — precisely the conflicting-state problem this project is about.
+
+---
+
+## 15. Open Decisions
 
 Unresolvable from the source documents. **No answers invented.** Assign an owner and a date; an
 undecided item on demo morning is a decision made badly.
@@ -1221,10 +1403,13 @@ undecided item on demo morning is a decision made badly.
 | 10 | **Is the $200 one shared account for all six developers, or per person?** | Changes the effective budget by 6×, and determines whether developers need IAM users in a shared account with scoped permissions. Everything in §13 assumes **one shared account**. | Team lead |
 | 11 | **Gemini: free tier or paid billing, and who owns that budget?** | Not covered by the AWS credit (§13.5). Free-tier rate limits exhausted during rehearsal will also be exhausted during judging, and the dual-run second pass doubles calls in the 0.80–0.89 confidence band. | AI/NLP owner + team lead |
 | 12 | **Who is the named owner of the weekly Cost Explorer check?** | A guardrail with no owner is not a guardrail (§13.3). One name, not "the team". | Team lead |
+| 13 | **Which team members are providing standby accounts, in what order?** | §14.7's table is empty until this is answered, and the answer must exist *before* it is needed. Each must be that person's own account (§14.0). | Team lead |
+| 14 | **Is a domain worth $0.50/month to keep the demo URL stable across a migration?** | A Route 53 zone held in one stable account means migrating changes an A record rather than the URL judges were given (§14.5). Interacts with decision 2. | Team lead |
+| 15 | **When is the account-migration rehearsal scheduled?** | An unrehearsed migration is not a fallback (§14.6). Needs a date in the first fortnight, not an intention. | Team lead |
 
 ---
 
-## 15. Document Provenance
+## 16. Document Provenance
 
 | Source | Used for |
 |---|---|
